@@ -31,6 +31,7 @@ up here as a supplicant timeout.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 NM_SERVICE = "org.freedesktop.NetworkManager"
@@ -150,16 +151,36 @@ def group_interfaces(root=SYS_CLASS_NET) -> set[str]:
 BAND_24 = "2.4 GHz"
 BAND_5 = "5 GHz"
 
+# "channel 1 (2412 MHz), width: 20 MHz, center1: 2412 MHz", as ``iw dev
+# <interface> info`` writes it. The number in brackets is the one wanted;
+# the channel number before it means different frequencies in different
+# bands, which is the whole question here.
+_INFO_CHANNEL = re.compile(r"^channel\s+\d+\s+\((\d+(?:\.\d+)?)\s*MHz\)")
+
+
+def _band_of(megahertz: float) -> str | None:
+    """The band a frequency falls in, or None for one no group can use.
+
+    The two bands a receiver can put a group on. Six gigahertz is not in
+    Wi-Fi Direct's reach and anything else is not a band."""
+    if 2400 <= megahertz < 2500:
+        return BAND_24
+    if 5000 <= megahertz < 5900:
+        return BAND_5
+    return None
+
 
 def group_band(runner=None, interfaces=None) -> str | None:
     """Which band the Wi-Fi Direct group is actually running on.
 
-    The receiver decides this, not us. A group owner picks the channel its
-    group lives on, and a television that answers on one of the social
-    channels and never moves the group off it leaves a cast on 2.4 GHz at
-    twenty megahertz wide, where there is a fraction of the room a cast was
-    measured to need. Nothing on this side gets a vote, so the only thing to
-    be done about it is to notice.
+    Either end can own the group, and which end does decides nothing about
+    whether the answer matters: a television that answers on one of the
+    social channels and never moves the group off it, and this machine
+    owning a group it put on channel 1 itself, both leave a cast on 2.4 GHz
+    at twenty megahertz wide, where there is a fraction of the room a cast
+    was measured to need. Measured on a Samsung M7: our own side was the
+    group owner, on channel 1, while the desktop's Wi-Fi sat on 5 GHz —
+    so reading the desktop's own connection answers a different question.
 
     Noticing has to happen here rather than in the engine, because nothing the
     engine can reach knows the answer: NetworkManager publishes the peer and
@@ -167,6 +188,13 @@ def group_band(runner=None, interfaces=None) -> str | None:
     wpa_supplicant's own bus refuses anyone who is not root. The frequency is
     in the kernel, where the netlink interface will give it to any user who
     asks, and iw is what asks.
+
+    ``info`` is asked first because it answers in both roles. ``link``
+    describes an association this side made, so on a group this side owns it
+    says only "Not connected." and carries no frequency at all — which is
+    how a cast on channel 1 went unnoticed. ``link`` is still read when
+    ``info`` says nothing, being the reading that has worked on groups owned
+    by the other end.
 
     None where there is no group up, where iw is not installed, or where it
     says anything this does not understand. A band that cannot be read is not
@@ -181,10 +209,22 @@ def group_band(runner=None, interfaces=None) -> str | None:
 
     for interface in found:
         try:
-            output = run(["iw", "dev", interface, "link"])
+            info = run(["iw", "dev", interface, "info"])
         except Exception:
             return None
-        for line in (output or "").splitlines():
+        for line in (info or "").splitlines():
+            match = _INFO_CHANNEL.match(line.strip())
+            if not match:
+                continue
+            band = _band_of(float(match.group(1)))
+            if band:
+                return band
+
+        try:
+            link = run(["iw", "dev", interface, "link"])
+        except Exception:
+            return None
+        for line in (link or "").splitlines():
             line = line.strip()
             if not line.startswith("freq:"):
                 continue
@@ -192,12 +232,9 @@ def group_band(runner=None, interfaces=None) -> str | None:
                 megahertz = float(line.split(":", 1)[1].strip())
             except ValueError:
                 continue
-            # The two bands a receiver can put a group on. Six gigahertz is
-            # not in Wi-Fi Direct's reach and anything else is not a band.
-            if 2400 <= megahertz < 2500:
-                return BAND_24
-            if 5000 <= megahertz < 5900:
-                return BAND_5
+            band = _band_of(megahertz)
+            if band:
+                return band
     return None
 
 

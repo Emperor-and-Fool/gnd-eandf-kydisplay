@@ -87,7 +87,12 @@ if __name__ == "__main__":
 
 
 class GroupBandTests(unittest.TestCase):
-    """Which band the receiver put the group on, read from the kernel."""
+    """Which band the group is running on, read from the kernel.
+
+    Either end can own the group. ``link`` answers only on a group the other
+    end owns; on one this side owns it says "Not connected." and names no
+    frequency, which is how a cast on channel 1 went unnoticed on a Samsung
+    M7. ``info`` answers in both roles, so it is asked first."""
 
     LINK_24 = """Connected to 42:cb:8b:51:29:24 (on p2p-wlp0s20-1)
 \tSSID: DIRECT-ft
@@ -101,14 +106,54 @@ class GroupBandTests(unittest.TestCase):
 \tsignal: -63 dBm
 \ttx bitrate: 263.3 MBit/s VHT-MCS 6 80MHz VHT-NSS 1
 """
+    # Captured on the Samsung M7, 25 Dec, with this machine owning the group.
+    INFO_GO_24 = """Interface p2p-wlp0s20-5
+\tifindex 18
+\twdev 0x8
+\taddr 04:cf:4b:d7:52:e6
+\tssid DIRECT-ih
+\ttype P2P-GO
+\twiphy 0
+\tchannel 1 (2412 MHz), width: 20 MHz, center1: 2412 MHz
+\ttxpower 22.00 dBm
+"""
+    INFO_GO_5 = INFO_GO_24.replace(
+        "channel 1 (2412 MHz), width: 20 MHz, center1: 2412 MHz",
+        "channel 36 (5180 MHz), width: 80 MHz, center1: 5210 MHz")
+    # What ``link`` says about a group this side owns: no frequency at all.
+    LINK_NONE = "Not connected.\n"
+    # An interface that is up but not yet operating names no channel.
+    INFO_NO_CHANNEL = """Interface p2p-wlp0s20-5
+\tifindex 18
+\ttype P2P-GO
+"""
+
+    @staticmethod
+    def _reader(info, link):
+        """``iw`` answering ``info`` and ``link`` differently, as it does."""
+        def run(argv):
+            return info if argv[-1] == "info" else link
+
+        return run
+
+    def test_a_group_this_side_owns_on_a_social_channel_is_named(self):
+        # The M7 case: link says nothing, info carries channel 1.
+        band = group_band(runner=self._reader(self.INFO_GO_24, self.LINK_NONE),
+                          interfaces=lambda: {"p2p-wlp0s20-5"})
+        self.assertEqual(band, p2p.BAND_24)
+
+    def test_a_group_this_side_owns_on_five_gigahertz_is_named(self):
+        band = group_band(runner=self._reader(self.INFO_GO_5, self.LINK_NONE),
+                          interfaces=lambda: {"p2p-wlp0s20-5"})
+        self.assertEqual(band, p2p.BAND_5)
 
     def test_a_group_on_a_social_channel_is_named(self):
-        band = group_band(runner=lambda _argv: self.LINK_24,
+        band = group_band(runner=self._reader(self.INFO_NO_CHANNEL, self.LINK_24),
                           interfaces=lambda: {"p2p-wlp0s20-1"})
         self.assertEqual(band, p2p.BAND_24)
 
     def test_a_group_on_five_gigahertz_is_named(self):
-        band = group_band(runner=lambda _argv: self.LINK_5,
+        band = group_band(runner=self._reader(self.INFO_NO_CHANNEL, self.LINK_5),
                           interfaces=lambda: {"p2p-wlp0s20-8"})
         self.assertEqual(band, p2p.BAND_5)
 
@@ -123,22 +168,35 @@ class GroupBandTests(unittest.TestCase):
         self.assertIsNone(group_band(runner=explode,
                                      interfaces=lambda: {"p2p-wlp0s20-1"}))
 
-    def test_an_interface_with_no_link_is_not_an_answer(self):
-        self.assertIsNone(group_band(runner=lambda _argv: "Not connected.\n",
-                                     interfaces=lambda: {"p2p-wlp0s20-1"}))
+    def test_an_interface_that_says_nothing_either_way_is_not_an_answer(self):
+        self.assertIsNone(
+            group_band(runner=self._reader(self.INFO_NO_CHANNEL, self.LINK_NONE),
+                       interfaces=lambda: {"p2p-wlp0s20-1"}))
 
     def test_a_frequency_in_neither_band_is_not_an_answer(self):
         # Six gigahertz is out of Wi-Fi Direct's reach; reading it as a band
         # would turn an impossibility into a warning.
-        self.assertIsNone(group_band(runner=lambda _argv: "\tfreq: 6135.0\n",
-                                     interfaces=lambda: {"p2p-wlp0s20-1"}))
+        self.assertIsNone(
+            group_band(runner=self._reader("\tchannel 1 (6135 MHz), width: 20 MHz\n",
+                                           "\tfreq: 6135.0\n"),
+                       interfaces=lambda: {"p2p-wlp0s20-1"}))
 
     def test_the_interface_is_the_one_that_is_up(self):
         seen = []
 
         def record(argv):
             seen.append(argv)
-            return self.LINK_24
+            return self.INFO_GO_24
 
         group_band(runner=record, interfaces=lambda: {"p2p-wlp0s20-3"})
-        self.assertEqual(seen, [["iw", "dev", "p2p-wlp0s20-3", "link"]])
+        self.assertEqual(seen, [["iw", "dev", "p2p-wlp0s20-3", "info"]])
+
+    def test_link_is_only_read_when_info_says_nothing(self):
+        seen = []
+
+        def record(argv):
+            seen.append(argv[-1])
+            return self.INFO_NO_CHANNEL if argv[-1] == "info" else self.LINK_24
+
+        group_band(runner=record, interfaces=lambda: {"p2p-wlp0s20-3"})
+        self.assertEqual(seen, ["info", "link"])
